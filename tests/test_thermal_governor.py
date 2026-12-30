@@ -8,6 +8,7 @@ not guaranteed to be installed in CI).
 from __future__ import annotations
 
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -49,6 +51,7 @@ from thermal_governor.sensors import (
     MockSensor,
     NvidiaSmiSensor,
     Reading,
+    Sensor,
     SensorError,
     detect_sensors,
     parse_lhm_json,
@@ -228,6 +231,68 @@ class LibreHardwareMonitorParseTest(unittest.TestCase):
         self.assertFalse(sensor.available())
         with self.assertRaises(SensorError):
             sensor.read()
+
+    def test_http_sensor_available_and_reads_on_any_os(self):
+        # 3-B: the HTTP endpoint must work on Linux too (probe instead of OS check).
+        payload = json.dumps(self.TREE).encode("utf-8")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_address[1]}/data.json"
+        try:
+            sensor = LibreHardwareMonitorSensor(url=url)
+            self.assertTrue(sensor.available())
+            readings = sensor.read()
+            self.assertEqual(len(readings), 3)
+            sensors = detect_sensors(prefer=["lhm"], lhm_url=url)
+            self.assertEqual(len(sensors), 1)
+            self.assertIsInstance(sensors[0], LibreHardwareMonitorSensor)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    @unittest.skipIf(os.name == "nt", "Windows always reports LHM available")
+    def test_http_sensor_unreachable_is_not_available(self):
+        sensor = LibreHardwareMonitorSensor(url="http://127.0.0.1:9/data.json", timeout=0.5)
+        self.assertFalse(sensor.available())
+        self.assertEqual(detect_sensors(prefer=["lhm"], lhm_url=sensor.url), [])
+
+    def test_detect_sensors_accepts_lhm_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "data.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.TREE, fh)
+            sensors = detect_sensors(
+                prefer=["lhm"], lhm_url="http://127.0.0.1:9/unused.json", lhm_path=path
+            )
+            self.assertEqual(len(sensors), 1)
+            self.assertEqual(len(sensors[0].read()), 3)
+            self.assertEqual(len(sensors[0].read()), 3)
+
+    def test_auto_detect_on_linux_uses_lhm_path(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "data.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(self.TREE, fh)
+            with mock.patch.object(os, "name", "posix"), \
+                    mock.patch("thermal_governor.sensors.NvidiaSmiSensor.available", return_value=False), \
+                    mock.patch("thermal_governor.sensors.LinuxSysfsSensor.available", return_value=False), \
+                    mock.patch("thermal_governor.sensors.LmSensorsSensor.available", return_value=False):
+                sensors = detect_sensors(lhm_path=path)
+            self.assertTrue(any(isinstance(s, LibreHardwareMonitorSensor) for s in sensors))
 
 
 class SysfsParseTest(unittest.TestCase):
@@ -414,6 +479,43 @@ class ProtectionTest(unittest.TestCase):
         self.assertFalse(is_protected_name("python"))
         self.assertFalse(is_protected_name("blender.exe"))
         self.assertIn("systemd", PROTECTED_NAMES)
+
+    def test_protected_name_kernel_thread_and_systemd_families(self):
+        # 3-A: kernel threads and systemd units carry suffixes, so exact matching missed them.
+        protected = [
+            "kworker",
+            "kworker/0:1-events",
+            "kworker/u8:2",
+            "kworker/12:2+events",
+            "ksoftirqd/0",
+            "migration/0",
+            "watchdog/0",
+            "rcu_sched",
+            "rcu_preempt",
+            "rcu_tasks_kthread",
+            "systemd-resolved",
+            "systemd-timesyncd",
+            "systemd-networkd",
+            "systemd-oomd",
+            "systemd-journald",
+        ]
+        for name in protected:
+            self.assertTrue(is_protected_name(name), name)
+        for name in ("python", "blender", "worker", "my_systemd_tool", "mywatchdog"):
+            self.assertFalse(is_protected_name(name), name)
+
+    def test_controller_skips_kernel_threads_and_systemd_units(self):
+        for name in (
+            "kworker/0:1-events",
+            "ksoftirqd/0",
+            "migration/0",
+            "watchdog/0",
+            "systemd-resolved",
+        ):
+            c = ProcessController([ProcessInfo(pid=4242, name=name)], apply=False)
+            self.assertEqual(c.targets, [], name)
+            self.assertEqual(c.skipped[0][2], "protected: critical system process")
+            self.assertEqual(c.reconcile("paused"), [], name)
 
     def test_self_and_ancestors_always_protected(self):
         guarded = get_self_and_ancestors()
@@ -774,6 +876,34 @@ class CliWatchTest(unittest.TestCase):
             code, _, err = run_cli(["watch", "--interval", "0", "--max-ticks", "1"])
         self.assertEqual(code, 1)
         self.assertIn("No supported temperature sensor", err)
+
+    def test_watch_persistent_sensor_errors_exit_1(self):
+        # 3-C: a sensor that fails on every tick must end watch with exit code 1.
+        class DeadSensor(Sensor):
+            name = "dead"
+
+            def read(self):
+                raise SensorError("sensor broke")
+
+        with mock.patch("thermal_governor.cli.build_sensors", return_value=[DeadSensor()]):
+            code, out, err = run_cli(["watch", "--interval", "0", "--max-ticks", "2"])
+        self.assertEqual(code, 1)
+        self.assertIn("sensor broke", out)
+        self.assertIn("No sensor produced a valid reading", err)
+
+    def test_watch_persistent_sensor_errors_exit_1_json(self):
+        class DeadSensor(Sensor):
+            name = "dead"
+
+            def read(self):
+                raise SensorError("sensor broke")
+
+        with mock.patch("thermal_governor.cli.build_sensors", return_value=[DeadSensor()]):
+            code, out, err = run_cli(["watch", "--interval", "0", "--max-ticks", "1", "--json"])
+        self.assertEqual(code, 1)
+        lines = [json.loads(line) for line in out.strip().splitlines()]
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0]["sensor_errors"])
 
     def test_mock_spec_errors(self):
         for spec in ("cpu", "cpu=", "disk=50", "cpu=abc"):

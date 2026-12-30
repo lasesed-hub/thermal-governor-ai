@@ -512,7 +512,23 @@ class LibreHardwareMonitorSensor(Sensor):
     def available(self) -> bool:
         if self.path:
             return os.path.isfile(self.path)
-        return os.name == "nt"  # only auto-probe on Windows
+        if os.name == "nt":
+            return True  # auto-probe on Windows (server at self.url)
+        # Linux/macOS: the HTTP JSON endpoint works anywhere LibreHardwareMonitor
+        # (or a compatible exporter) serves it, so probe the URL instead of
+        # refusing by OS.
+        return self._probe_http()
+
+    def _probe_http(self) -> bool:
+        try:
+            req = urllib.request.Request(
+                self.url, headers={"User-Agent": "thermal-governor-ai"}
+            )
+            with urllib.request.urlopen(req, timeout=min(self.timeout, 1.0)) as resp:  # noqa: S310 - user-configured URL
+                status = getattr(resp, "status", 200)
+                return 200 <= int(status) < 300
+        except Exception:
+            return False
 
     def read(self) -> List[Reading]:
         readings = parse_lhm_json(self._load())
@@ -535,11 +551,14 @@ def _dedupe(readings: Iterable[Reading]) -> List[Reading]:
 def detect_sensors(
     prefer: Optional[Sequence[str]] = None,
     lhm_url: str = "http://127.0.0.1:8085/data.json",
+    lhm_path: Optional[str] = None,
 ) -> List[Sensor]:
     """Return the sensors that make sense on this machine.
 
     ``prefer`` optionally restricts the list to named back-ends
     (``nvidia-smi``, ``sysfs``, ``lm-sensors``, ``psutil``, ``lhm``).
+    ``lhm_path`` points at a local LibreHardwareMonitor ``data.json`` file
+    (works on Linux too); otherwise ``lhm_url`` is fetched over HTTP.
     """
     candidates: List[Sensor] = []
     if prefer:
@@ -553,7 +572,7 @@ def detect_sensors(
         if "psutil" in wanted:
             candidates.append(PsutilSensor())
         if "lhm" in wanted or "librehardwaremonitor" in wanted:
-            candidates.append(LibreHardwareMonitorSensor(url=lhm_url))
+            candidates.append(LibreHardwareMonitorSensor(url=lhm_url, path=lhm_path))
         return [c for c in candidates if c.available()]
 
     chosen: List[Sensor] = []
@@ -561,8 +580,8 @@ def detect_sensors(
     if nvidia.available():
         chosen.append(nvidia)
 
-    if os.name == "nt":
-        lhm = LibreHardwareMonitorSensor(url=lhm_url)
+    lhm = LibreHardwareMonitorSensor(url=lhm_url, path=lhm_path)
+    if os.name == "nt" or lhm_path:
         if lhm.available():
             chosen.append(lhm)
     else:
@@ -578,6 +597,10 @@ def detect_sensors(
             lm = LmSensorsSensor()
             if lm.available():
                 chosen.append(lm)
+        if not chosen:
+            # No native Linux sensors: accept an LHM HTTP endpoint if one is serving.
+            if lhm.available():
+                chosen.append(lhm)
 
     if not chosen:
         p = PsutilSensor()

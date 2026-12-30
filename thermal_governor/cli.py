@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from . import __version__
 from .controller import (
     PROTECTED_NAMES,
+    PROTECTED_PATTERNS,
     ProcessController,
     ProcessInfo,
     discover_targets,
@@ -107,7 +108,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--sensor", action="append", default=[], metavar="BACKEND",
                     help="restrict sensors: nvidia-smi, sysfs, lm-sensors, psutil, lhm")
     sp.add_argument("--lhm-url", default="http://127.0.0.1:8085/data.json",
-                    help="LibreHardwareMonitor JSON URL (Windows)")
+                    help="LibreHardwareMonitor JSON URL (Windows or any OS serving it)")
+    sp.add_argument("--lhm-path", default=None, metavar="FILE",
+                    help="local LibreHardwareMonitor data.json file (works on Linux too)")
     sp.add_argument("--mock", metavar="SPEC", help="scripted readings, e.g. 'cpu=91' or 'cpu=60,90;gpu=80'")
     sp.add_argument("--json", action="store_true", help="machine readable JSON output")
 
@@ -121,7 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     wp.add_argument("--sensor", action="append", default=[], metavar="BACKEND",
                     help="restrict sensors: nvidia-smi, sysfs, lm-sensors, psutil, lhm")
     wp.add_argument("--lhm-url", default="http://127.0.0.1:8085/data.json",
-                    help="LibreHardwareMonitor JSON URL (Windows)")
+                    help="LibreHardwareMonitor JSON URL (Windows or any OS serving it)")
+    wp.add_argument("--lhm-path", default=None, metavar="FILE",
+                    help="local LibreHardwareMonitor data.json file (works on Linux too)")
     wp.add_argument("--mock", metavar="SPEC", help="scripted readings, e.g. 'cpu=60,90,70' (for demos/tests)")
     wp.add_argument("--max-ticks", type=int, default=0, help="stop after N ticks (0 = unlimited)")
     wp.add_argument("--duration", type=float, default=0.0, help="stop after N seconds (0 = unlimited)")
@@ -194,7 +199,11 @@ def make_policy(args: argparse.Namespace) -> Policy:
 def build_sensors(args: argparse.Namespace) -> List[Sensor]:
     if getattr(args, "mock", None):
         return _parse_mock(args.mock)
-    return detect_sensors(prefer=_split_multi(getattr(args, "sensor", [])), lhm_url=args.lhm_url)
+    return detect_sensors(
+        prefer=_split_multi(getattr(args, "sensor", [])),
+        lhm_url=args.lhm_url,
+        lhm_path=getattr(args, "lhm_path", None),
+    )
 
 
 def read_all(sensors: Sequence[Sensor]) -> Tuple[list, List[str]]:
@@ -361,12 +370,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
 
     start = time.monotonic()
     tick = 0
+    had_reading = False
     exit_code = EXIT_OK
     try:
         while not stopping["flag"]:
             tick_start = time.monotonic()
             tick += 1
             readings, errors = read_all(sensors)
+            if readings:
+                had_reading = True
             decision = governor.update(readings)
             events = list(controller.reconcile(decision.mode))
             if decision.mode == "throttled" and controller.targets and not controller.paused_pids:
@@ -422,6 +434,14 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 signal.signal(signal.SIGTERM, old_term)
         except ValueError:
             pass
+        if tick > 0 and not had_reading:
+            # Every tick failed to produce a single reading: this is a sensor error,
+            # not a normal exit (README: exit code 1 = 센서 없음/오류).
+            exit_code = EXIT_ERROR
+            print(
+                "!! No sensor produced a valid reading during this watch session — exiting with code 1.",
+                file=sys.stderr,
+            )
         if not args.json:
             if controller.apply and (controller.paused_pids or controller.throttled_pids):
                 print("!! Some targets are still paused/throttled — release may have failed.", file=sys.stderr)
@@ -518,7 +538,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return EXIT_USAGE
 
     if getattr(args, "show_protected", False):
+        print("# exact names")
         print("\n".join(sorted(PROTECTED_NAMES)))
+        print("# glob patterns")
+        print("\n".join(PROTECTED_PATTERNS))
         return EXIT_OK
 
     _setup_logging(getattr(args, "verbose", False), getattr(args, "log", None))

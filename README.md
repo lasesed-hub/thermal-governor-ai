@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)](#-기술-스택)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-0-brightgreen.svg)](#-기술-스택)
-[![Tests: 74 passing](https://img.shields.io/badge/tests-74%20passing-success.svg)](#-테스트)
+[![Tests: 82 passing](https://img.shields.io/badge/tests-82%20passing-success.svg)](#-테스트)
 [![Dry-run by default](https://img.shields.io/badge/signals-dry--run%20by%20default-orange.svg)](#-안전-설계-중요)
 
 ---
@@ -82,7 +82,7 @@ python3 thermal_governor.py watch --pid "$JOB_PID" --apply --log governor.log
 | `nvidia-smi` | Windows · Linux | NVIDIA GPU 온도 | 드라이버만 있으면 별도 설치 없음 |
 | `sysfs` (`/sys/class/hwmon`, `/sys/class/thermal`) | Linux | CPU (`coretemp`, `k10temp`, `x86_pkg_temp` …), GPU (`amdgpu`, `nouveau` …) | 자동 감지 |
 | `lm-sensors` (`sensors -j`) | Linux | 위와 동일 (sysfs로 못 찾을 때 대체) | `lm-sensors` 패키지 필요 |
-| `LibreHardwareMonitor` JSON | Windows · Linux(파일) | CPU Package/Core, GPU Core | HTTP(`127.0.0.1:8085`) 또는 `--lhm-url`/파일 |
+| `LibreHardwareMonitor` JSON | Windows · Linux · macOS | CPU Package/Core, GPU Core | HTTP(`127.0.0.1:8085`, `--lhm-url`) 또는 로컬 `data.json` 파일(`--lhm-path`). Windows가 아닌 OS에서는 HTTP 엔드포인트를 실제로 응답하는지 확인한 뒤 사용합니다(자동 감지는 Linux 네이티브 센서가 없을 때만, `--lhm-path`를 주면 바로 사용). |
 | `psutil` | 크로스 플랫폼 | 가능한 경우 온도 센서 | 최후의 대체 수단 |
 | `mock` | 전부 | `--mock 'cpu=60,90,70;gpu=70,83'` 스크립트 | 데모·테스트용 |
 
@@ -128,7 +128,7 @@ python3 thermal_governor.py watch --pid "$JOB_PID" --apply --log governor.log
 |---|---|
 | **드라이런 기본값** | `--apply` 없이는 `SIGSTOP`/`SIGCONT`를 절대 보내지 않습니다. `watch`는 무엇을 *할지*만 출력합니다. |
 | **타겟 명시 필수** | `--pid` / `--name`을 주지 않으면 타겟이 없어 아무 일도 하지 않습니다. |
-| **시스템 프로세스 보호** | `init`, `systemd*`, 커널 스레드(`kworker`, `ksoftirqd` …), `Xorg`/`Xwayland`, `gnome-shell`, `plasmashell`, `sshd`, `NetworkManager`, Windows의 `System`, `csrss`, `winlogon`, `lsass`, `services`, `svchost`, `explorer`, `dwm`, `MsMpEng` 등은 이름으로 지목해도 건너뜁니다. 전체 목록: `python3 thermal_governor.py status --show-protected` |
+| **시스템 프로세스 보호** | `init`, `systemd` 및 `systemd-*` 유닛(`systemd-resolved`·`systemd-timesyncd` 등), 커널 스레드 계열(`kworker*` — `kworker/0:1-events` 포함, `ksoftirqd*`, `migration*`, `watchdog*`, `rcu_*`, `kswapd*` …), `Xorg`/`Xwayland`, `gnome-shell`, `plasmashell`, `sshd`, `NetworkManager`, Windows의 `System`, `csrss`, `winlogon`, `lsass`, `services`, `svchost`, `explorer`, `dwm`, `MsMpEng` 등은 정확한 이름과 글롭 패턴으로 매칭해 이름으로 지목해도 건너뜁니다. 전체 목록·패턴: `python3 thermal_governor.py status --show-protected` |
 | **자기 보호** | 가디언 자신, 부모 셸, 조상 프로세스 체인은 항상 보호 대상입니다(자기가 자기를 멈추는 일 불가). |
 | **종료 시 자동 재개** | 정상 종료·`Ctrl+C`·`SIGTERM`·예외 모두 `finally`에서 멈춘 타겟을 재개합니다. 가디언이 강제 종료(`SIGKILL`)된 경우에만 작업이 멈춘 채 남을 수 있으니, 그때는 `kill -CONT <PID>`로 직접 재개하세요. |
 | **되돌릴 수 있는 감속** | THROTTLE은 nice 값 조정이 아니라 **멈췄다 재개하는 듀티사이클**입니다. 일반 사용자 권한으로는 nice를 낮췄다 되돌리지 못하는 경우가 많기 때문입니다. |
@@ -169,7 +169,7 @@ python3 thermal_governor.py watch [--pid PID] [--name PATTERN] [--apply]
 - `--throttle-duty`: THROTTLE일 때 각 주기에서 타겟을 멈추는 비율 (0~1, 기본 0.5).
 - `--log FILE`: 사람이 읽는 로그를 파일에 추가.
 - `--json`: 틱마다 JSON 한 줄(모드·결정·이벤트·센서 오류).
-- 종료 코드: `0` 정상, `1` 센서 없음/오류, `2` 사용법 오류.
+- 종료 코드: `0` 정상, `1` 센서 없음/오류(감시 중 단 한 번도 유효한 온도를 읽지 못하고 종료한 경우 포함), `2` 사용법 오류.
 
 ### `simulate` — 하드웨어 없이 상태 기계 체험
 
@@ -198,7 +198,7 @@ python3 thermal_governor.py simulate --profile cpu-ramp --json
 python3 -m unittest discover -s tests -v
 ```
 
-- **74개 테스트 ALL PASS** (Python 3.12에서 확인; 표준 라이브러리 `unittest`만 사용)
+- **82개 테스트 ALL PASS** (Python 3.12에서 확인; 표준 라이브러리 `unittest`만 사용)
 - 센서 파서(`nvidia-smi`, lm-sensors JSON, sysfs, LibreHardwareMonitor JSON), Mock 센서
 - 정책 검증·승격/강등·히스테리시스·다중 센서·센서 실패 유지
 - 보호 목록, 자기/조상 보호, 이름/PID 타겟 탐색
@@ -228,7 +228,7 @@ thermal-governor-ai/
 │   ├── controller.py              # 타겟 탐색·보호 목록·pause/스로틀 펄스/재개
 │   └── cli.py                     # status / watch / simulate
 ├── tests/
-│   └── test_thermal_governor.py   # unittest 74개
+│   └── test_thermal_governor.py   # unittest 82개
 ├── LICENSE                        # MIT
 ├── .gitignore
 └── README.md

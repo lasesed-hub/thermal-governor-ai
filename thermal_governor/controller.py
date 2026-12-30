@@ -42,6 +42,7 @@ log = logging.getLogger("thermal_governor.controller")
 
 __all__ = [
     "PROTECTED_NAMES",
+    "PROTECTED_PATTERNS",
     "ProcessInfo",
     "ActionEvent",
     "ProcessController",
@@ -73,6 +74,32 @@ PROTECTED_NAMES: frozenset = frozenset(
         "shellexperiencehost", "runtimebroker", "audiodg", "conhost",
         "wudfhost", "win32k", "smartscreen", "lockapp",
     }
+)
+
+
+# Glob families for critical processes whose exact instance names vary:
+# kernel threads carry "/<cpu>" or "-<flags>" suffixes (kworker/0:1-events,
+# ksoftirqd/0, migration/0, rcu_sched, ...) and systemd units are named
+# "systemd-<unit>" (systemd-resolved, systemd-timesyncd, systemd-networkd, ...).
+# Matched case-insensitively against the normalized process name (no .exe).
+PROTECTED_PATTERNS: Tuple[str, ...] = (
+    "kworker*",
+    "ksoftirqd*",
+    "kthreadd*",
+    "migration*",
+    "watchdog*",
+    "rcu_*",
+    "rcu*",
+    "kswapd*",
+    "kcompactd*",
+    "khugepaged*",
+    "irq/*",
+    "cpuhp/*",
+    "systemd-*",
+    "systemd.*",
+    "systemd*",
+    "dbus-broker*",
+    "dbus-daemon*",
 )
 
 
@@ -119,7 +146,29 @@ def _norm(name: str) -> str:
 
 
 def is_protected_name(name: str, protected_names: Iterable[str] = PROTECTED_NAMES) -> bool:
-    return _norm(name) in protected_names
+    """True if ``name`` is a protected system process.
+
+    Matches (a) exact names from ``protected_names`` (case-insensitive, with
+    ``.exe`` stripped), (b) glob entries supplied in ``protected_names``, and
+    (c) the built-in glob families in :data:`PROTECTED_PATTERNS` such as
+    ``kworker*`` (kworker/0:1-events), ``ksoftirqd*`` (ksoftirqd/0) and
+    ``systemd-*`` (systemd-resolved).
+    """
+    norm = _norm(name)
+    if not norm:
+        return False
+    for entry in protected_names:
+        pattern = _norm(str(entry))
+        if not pattern:
+            continue
+        if norm == pattern:
+            return True
+        if any(ch in pattern for ch in "*?[") and fnmatch.fnmatch(norm, pattern):
+            return True
+    for pattern in PROTECTED_PATTERNS:
+        if fnmatch.fnmatch(norm, pattern):
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------- #
